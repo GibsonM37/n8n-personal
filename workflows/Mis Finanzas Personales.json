@@ -1,0 +1,768 @@
+{
+  "name": "Mis Finanzas Personales",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "q": "is:unread (pago OR compra OR confirmación OR recibo OR factura OR facturación OR \"orden de\" OR payment OR receipt OR \"Alertas y Notificaciones\" OR filename:zip OR filename:pdf OR filename:xml)"
+        },
+        "options": {
+          "dataPropertyAttachmentsPrefixName": "adj_",
+          "downloadAttachments": true
+        }
+      },
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.3,
+      "position": [-2000, 80],
+      "id": "36ce02a3-348e-49b7-9764-eedbdd9bb5ec",
+      "name": "Gmail Gastos",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "kyqfZcYHpaYyuqSg",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ Object.keys($('Gmail Gastos').item.binary || {}).some(k => (($('Gmail Gastos').item.binary[k].fileName) || '').toLowerCase().endsWith('.zip')) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-1760, 80],
+      "id": "c8205d43-d3c6-42eb-b873-283fdaa8cd3e",
+      "name": "IF Hay ZIP"
+    },
+    {
+      "parameters": {
+        "binaryPropertyName": "={{ Object.keys($('Gmail Gastos').item.binary).filter(k => (($('Gmail Gastos').item.binary[k].fileName) || '').toLowerCase().endsWith('.zip')).join(',') }}"
+      },
+      "type": "n8n-nodes-base.compression",
+      "typeVersion": 1.1,
+      "position": [-1520, -100],
+      "id": "757c5090-a274-4275-b51e-2ce15e5f07b0",
+      "name": "Descomprimir ZIP",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Une los adjuntos (vengan de un ZIP descomprimido o directo del correo) en un formato único.\n// Regla 2 - Prioridad 1: solo JavaScript nativo, sin IA en esta etapa.\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const bin = items[i].binary || {};\n  const llaves = Object.keys(bin);\n\n  const xmlKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.xml'));\n  const pdfKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.pdf'));\n\n  // Ancla al trigger (Regla 4): así no se rompe si insertamos nodos intermedios (por ejemplo un Wait).\n  const correo = $('Gmail Gastos').item.json;\n  const remitente = correo.from?.value?.[0]?.address || correo.From || 'desconocido';\n  const asunto = correo.subject || correo.Subject || 'sin asunto';\n  const cuerpo = correo.textPlain || correo.text || correo.snippet || '';\n\n  const binSalida = {};\n  if (xmlKey) binSalida.xml = bin[xmlKey];\n  if (pdfKey) binSalida.pdf = bin[pdfKey];\n\n  salida.push({\n    json: { remitente, asunto, cuerpo_texto: cuerpo, tiene_xml: !!xmlKey, tiene_pdf: !!pdfKey },\n    binary: binSalida\n  });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1280, 80],
+      "id": "427e3c9f-764d-4a53-ba9a-ad47661c29a6",
+      "name": "Separar Adjuntos"
+    },
+    {
+      "parameters": {
+        "jsCode": "// EXTRACTOR DE GASTOS - Regex primero, IA solo de respaldo (Regla 2 del proyecto).\n// Cada funcion extractora devuelve null si no reconoce el formato; gana la primera que acierte.\n\nfunction limpiarValor(crudo) {\n  if (!crudo) return '0';\n  return crudo.split('.')[0].replace(/[^\\d]/g, '') || '0';\n}\n\nconst extractores = {\n  // Factura DIAN propia adjunta en XML (ej. servicios publicos, compras con NIT).\n  xmlDian: (xmlTexto) => {\n    let xml = xmlTexto;\n    const mCdata = xml.match(/<!\\[CDATA\\[(<\\?xml[\\s\\S]*?<\\/Invoice>)\\]\\]>/);\n    if (mCdata) xml = mCdata[1];\n    xml = xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&amp;/g, '&');\n\n    const total = xml.match(/<cbc:PayableAmount[^>]*>([\\d.]+)<\\/cbc:PayableAmount>/i)?.[1];\n    const entidad = xml.match(/<cac:AccountingSupplierParty>[\\s\\S]*?<cbc:RegistrationName[^>]*>([^<]+)<\\/cbc:RegistrationName>/i)?.[1]?.toUpperCase();\n    const referencia = xml.match(/<cbc:ID[^>]*>([A-Z0-9-]+)<\\/cbc:ID>/i)?.[1];\n\n    if (!total || !entidad) return null;\n    return { entidad, valor_pagado: limpiarValor(total), referencia: referencia || 'N/A', moneda: 'COP', confidence_score: 100, metodo_extraccion: 'REGEX_XML' };\n  },\n\n  // Comprobantes Nequi / Puntored.\n  nequi: (texto) => {\n    const valor = texto.match(/valor[:\\s]*\\$?\\s*([0-9.,]+)/i)?.[1];\n    if (!valor) return null;\n    const referencia = texto.match(/referencia\\s*(?:1|de pago)?[:\\s]*([0-9]{8,})/i)?.[1]\n      || texto.match(/id\\s*transacci[óo]n[:\\s]*([0-9]+)/i)?.[1] || 'N/A';\n    return { entidad: 'NEQUI', valor_pagado: limpiarValor(valor), referencia, moneda: 'COP', confidence_score: 90, metodo_extraccion: 'REGEX_NEQUI' };\n  },\n\n  // Notificaciones push de apps bancarias / plataformas (Bancolombia, Booking, generico).\n  notificacionApp: (texto, remitente) => {\n    const plano = texto.replace(/\\s+/g, ' ').toLowerCase();\n    const rBancolombia = /pagaste\\s*\\$?\\s*([\\d.,]+)/i;\n    const rBooking = /importe pagado.{0,80}?€\\s*([\\d.,]+)/i;\n    const rGenerico = /(?:total|monto|valor|pagado).{0,50}?(?:\\$|€|usd|cop)\\s*([\\d.,]+)/i;\n\n    const match = plano.match(rBancolombia) || plano.match(rBooking) || plano.match(rGenerico);\n    if (!match) return null;\n\n    const remitenteSeguro = String(remitente || '').toLowerCase();\n    let entidad = 'DESCONOCIDA';\n    let moneda = 'COP';\n    if (remitenteSeguro.includes('bancolombia') || plano.includes('bancolombia')) entidad = 'BANCOLOMBIA APP';\n    else if (remitenteSeguro.includes('booking') || plano.includes('booking')) { entidad = 'BOOKING.COM'; moneda = 'EUR'; }\n\n    return { entidad, valor_pagado: limpiarValor(match[1]), referencia: 'N/A', moneda, confidence_score: 85, metodo_extraccion: 'REGEX_NOTIFICACION' };\n  }\n};\n\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const j = items[i].json;\n  let resultado = null;\n\n  if (j.tiene_xml) {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'xml');\n    resultado = extractores.xmlDian(buf.toString('utf8'));\n  }\n\n  if (!resultado) {\n    const texto = `${j.asunto} ${j.cuerpo_texto}`;\n    if (/nequi|puntored/i.test(texto)) resultado = extractores.nequi(texto);\n    if (!resultado) resultado = extractores.notificacionApp(texto, j.remitente);\n  }\n\n  if (!resultado) {\n    resultado = { entidad: 'DESCONOCIDA', valor_pagado: '0', referencia: 'N/A', moneda: 'COP', confidence_score: 0, metodo_extraccion: 'NINGUNO' };\n  }\n\n  salida.push({\n    json: {\n      ...resultado,\n      origen: 'EMAIL',\n      remitente: j.remitente,\n      asunto: j.asunto,\n      texto_original: `${j.asunto} ${j.cuerpo_texto}`.slice(0, 2000)\n    },\n    binary: items[i].binary\n  });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1040, 80],
+      "id": "a2d53115-7f37-45be-9981-b6f1fd2643a9",
+      "name": "Extractor Regex Gastos"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c2",
+              "leftValue": "={{ $('Extractor Regex Gastos').item.json.confidence_score }}",
+              "rightValue": 80,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            },
+            {
+              "id": "c3",
+              "leftValue": "={{ $('Extractor Regex Gastos').item.json.valor_pagado }}",
+              "rightValue": "0",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-800, 80],
+      "id": "55e3d0ff-1d8f-4dfc-8f9c-734feefafed7",
+      "name": "IF Extraccion Confiable"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Extractor Regex Gastos').item.json.texto_original }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "=Eres un asistente financiero experto. Tu tarea es leer el texto de un correo electrónico que contiene un recibo de pago o factura, y extraer los datos.\n\nEs OBLIGATORIO que respondas ÚNICAMENTE con un objeto JSON válido que contenga exactamente estas 4 llaves (keys), sin agregar texto adicional:\n\n\"entidad\": El nombre de la empresa a la que se le pagó (Ej: \"NEQUI\", \"DECATHLON\", \"ENEL\", \"ACUEDUCTO\").\n\n\"valor_pagado\": El valor total pagado. OBLIGATORIO: Solo números, sin símbolos de $, sin puntos ni comas (Ej: si dice $34.030, devuelve \"34030\").\n\n\"referencia\": El número de factura, cuenta o referencia. Si no lo encuentras, devuelve \"N/A\".\n\n\"mes\": El nombre del mes en el que se hizo el pago, en español y con la primera letra mayúscula (Ej: \"Abril\", \"Marzo\")."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [-560, -120],
+      "id": "0dff12fe-3574-48ff-bc62-634b2dc35ec3",
+      "name": "Clasificador IA Respaldo",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-4o-mini"
+        },
+        "responsesApiEnabled": false,
+        "options": {
+          "responseFormat": "json_object"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [-560, 80],
+      "id": "ca78f68e-9146-42d7-9146-b69b4fe393a8",
+      "name": "OpenAI Chat Model IA Respaldo",
+      "credentials": {
+        "openAiApi": {
+          "id": "5ilgHbm9OrwaB13Y",
+          "name": "OpenAI-Siacomex-Cardona"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Si el regex no logro suficiente confianza, aqui se interpreta la respuesta de gpt-4o-mini.\n// KPI de Costos (Regla 2): esta ruta solo se ejecuta cuando el regex fallo, nunca por defecto.\nconst items = $input.all();\nconst salida = [];\n\nfor (const item of items) {\n  const raw = item.json.text || item.json.response || item.json.output || '';\n  let parsed = {};\n  try { parsed = JSON.parse(raw); } catch (e) { parsed = {}; }\n\n  const valorNum = parseInt(String(parsed.valor_pagado || '0').replace(/[^\\d]/g, ''), 10) || 0;\n  const entidadOk = !!(parsed.entidad && parsed.entidad.toLowerCase() !== 'desconocida');\n  const confidence_score = (valorNum > 0 && entidadOk) ? 80 : 0;\n\n  const previo = $('Extractor Regex Gastos').item.json;\n\n  salida.push({\n    json: {\n      entidad: (parsed.entidad || 'DESCONOCIDA').toUpperCase(),\n      valor_pagado: String(valorNum),\n      referencia: parsed.referencia || 'N/A',\n      moneda: previo.moneda || 'COP',\n      confidence_score,\n      metodo_extraccion: 'IA_GPT4O_MINI',\n      origen: 'EMAIL',\n      remitente: previo.remitente,\n      asunto: previo.asunto\n    },\n    binary: $('Extractor Regex Gastos').item.binary\n  });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-320, -120],
+      "id": "b2bcb3a7-c6a5-4166-a69c-1743c07cbd00",
+      "name": "Normalizar Salida IA"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c4",
+              "leftValue": "={{ $('Normalizar Salida IA').item.json.confidence_score }}",
+              "rightValue": 80,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-80, -120],
+      "id": "db36c59c-1494-4bb4-b2b1-cd06a2ec83ff",
+      "name": "IF Confianza IA Suficiente"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Punto de convergencia: llega desde el regex confiable, desde la IA de respaldo, o desde un registro\n// manual por Telegram. Aqui SI se usa $json (sin anclar) a proposito: los tres caminos anteriores no\n// comparten un nodo padre en comun, asi que anclar a un nombre fijo rompería el flujo segun la ruta tomada.\nconst items = $input.all();\nconst salida = [];\n\nconst fFecha = new Intl.DateTimeFormat('es-CO', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' });\nconst fMes = new Intl.DateTimeFormat('es-CO', { timeZone: 'America/Bogota', month: 'long' });\n\nfor (const item of items) {\n  const e = item.json;\n  const ahora = new Date();\n  const mesCrudo = fMes.format(ahora);\n\n  salida.push({\n    json: {\n      id_ejecucion: $execution.id,\n      fecha: fFecha.format(ahora),\n      mes: mesCrudo.charAt(0).toUpperCase() + mesCrudo.slice(1),\n      entidad: e.entidad,\n      valor_pagado: e.valor_pagado,\n      referencia: e.referencia,\n      moneda: e.moneda || 'COP',\n      origen: e.origen || 'TELEGRAM',\n      metodo_extraccion: e.metodo_extraccion,\n      confidence_score: e.confidence_score,\n      estado: 'Pagado'\n    },\n    binary: item.binary || {}\n  });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [160, 80],
+      "id": "6d46e844-0329-483f-81f4-e49ad5574d75",
+      "name": "Preparar Registro"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c5",
+              "leftValue": "={{ Object.keys($('Preparar Registro').item.binary || {}).length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [400, 80],
+      "id": "ba5007e5-012e-4ba3-b1e2-66eb5086e474",
+      "name": "IF Tiene Adjunto"
+    },
+    {
+      "parameters": {
+        "name": "={{ $('Preparar Registro').item.json.entidad }}_{{ $('Preparar Registro').item.json.fecha.replace(/\\//g,'-') }}_{{ $('Preparar Registro').item.json.id_ejecucion }}.{{ $('Preparar Registro').item.binary.pdf ? 'pdf' : 'xml' }}",
+        "driveId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "My Drive"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "1R9mJJZabvnueDE9CGCp5lFZ3zIF9jVQy",
+          "cachedResultName": "PDF FACTURAS",
+          "cachedResultUrl": "https://drive.google.com/drive/folders/1R9mJJZabvnueDE9CGCp5lFZ3zIF9jVQy"
+        },
+        "inputDataFieldName": "={{ $('Preparar Registro').item.binary.pdf ? 'pdf' : 'xml' }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [640, -120],
+      "id": "5cea2d98-2378-4784-99a3-f371cde087f5",
+      "name": "Subir Comprobante",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "googleDriveOAuth2Api": {
+          "id": "zaLMK6dEYPCgVZ9g",
+          "name": "gibsonmartinez37@gmail.com"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Punto de convergencia (con o sin comprobante adjunto): el registro se recupera desde \"Preparar Registro\",\n// que es el ancestro comun a ambas ramas, y se intenta leer el link de Drive solo si esa rama se ejecuto.\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const registro = $('Preparar Registro').item.json;\n  let link = 'Sin comprobante adjunto';\n  try {\n    const drive = $('Subir Comprobante').item.json;\n    if (drive && drive.webViewLink) link = drive.webViewLink;\n  } catch (e) {\n    // La rama \"Subir Comprobante\" no corrio para este item (no habia adjunto): se conserva el valor por defecto.\n  }\n\n  salida.push({ json: { ...registro, link_comprobante: link } });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 80],
+      "id": "875bf5f7-8858-493f-b3a7-b8b81f661d10",
+      "name": "Fijar Link Comprobante"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec",
+          "mode": "list",
+          "cachedResultName": "Control de Pagos 2026",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Hoja 1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Fecha": "={{ $('Fijar Link Comprobante').item.json.fecha }}",
+            "Servicio": "={{ $('Fijar Link Comprobante').item.json.entidad }}",
+            "Estado": "={{ $('Fijar Link Comprobante').item.json.estado }}",
+            "Valor Pagado": "={{ $('Fijar Link Comprobante').item.json.valor_pagado }}",
+            "Moneda": "={{ $('Fijar Link Comprobante').item.json.moneda }}",
+            "Referencia": "={{ $('Fijar Link Comprobante').item.json.referencia }}",
+            "Link Comprobante": "={{ $('Fijar Link Comprobante').item.json.link_comprobante }}",
+            "Origen": "={{ $('Fijar Link Comprobante').item.json.origen }}",
+            "Metodo Extraccion": "={{ $('Fijar Link Comprobante').item.json.metodo_extraccion }}",
+            "Confianza": "={{ $('Fijar Link Comprobante').item.json.confidence_score }}",
+            "ID Ejecucion": "={{ $('Fijar Link Comprobante').item.json.id_ejecucion }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "Fecha", "displayName": "Fecha", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Servicio", "displayName": "Servicio", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Estado", "displayName": "Estado", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Valor Pagado", "displayName": "Valor Pagado", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Moneda", "displayName": "Moneda", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Referencia", "displayName": "Referencia", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Link Comprobante", "displayName": "Link Comprobante", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Origen", "displayName": "Origen", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Metodo Extraccion", "displayName": "Metodo Extraccion", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "Confianza", "displayName": "Confianza", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true },
+            { "id": "ID Ejecucion", "displayName": "ID Ejecucion", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [1120, 80],
+      "id": "89fde690-9132-463e-ae47-3e722eaaa01c",
+      "name": "Registrar Gasto",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jICnwyo5e8tbt6Kz",
+          "name": "gibsonmartinez37@gmail.com"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "1719231896",
+        "text": "=✅ *Gasto Registrado*\n🏢 Entidad: {{ $('Fijar Link Comprobante').item.json.entidad }}\n💰 Valor: ${{ $('Fijar Link Comprobante').item.json.valor_pagado }} {{ $('Fijar Link Comprobante').item.json.moneda }}\n📅 Fecha: {{ $('Fijar Link Comprobante').item.json.fecha }}\n📑 Ref: {{ $('Fijar Link Comprobante').item.json.referencia }}\n🤖 Método: {{ $('Fijar Link Comprobante').item.json.metodo_extraccion }} (confianza {{ $('Fijar Link Comprobante').item.json.confidence_score }}%)\n🔗 Comprobante: {{ $('Fijar Link Comprobante').item.json.link_comprobante }}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1360, 80],
+      "id": "5e50cae5-8d64-489c-a16c-0a71a67477cc",
+      "name": "Notificar Usuario Exito",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "updates": ["message"],
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [-2000, 700],
+      "id": "18a14d76-3eae-4b84-a1a8-806286dbde80",
+      "name": "Telegram Trigger",
+      "webhookId": "34b830a6-6d4a-4be5-b8dc-d45d0052bde5",
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c6",
+              "leftValue": "={{ $('Telegram Trigger').item.json.message.text }}",
+              "rightValue": "^\\d+",
+              "operator": {
+                "type": "string",
+                "operation": "regex"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-1760, 700],
+      "id": "10fb452c-0266-4092-942e-7734a868861f",
+      "name": "IF Es Registro Manual"
+    },
+    {
+      "parameters": {
+        "jsCode": "// El usuario escribio algo como \"35000 uber\" o \"20000 en almuerzo\" directamente por Telegram.\nconst items = $input.all();\nconst salida = [];\n\nfor (const item of items) {\n  const texto = $('Telegram Trigger').item.json.message?.text || '';\n  const match = texto.match(/(\\d+)\\s+(?:de\\s+|en\\s+|en el\\s+|en la\\s+|del\\s+)?(.+)/i);\n\n  salida.push({\n    json: {\n      entidad: match ? match[2].trim().toUpperCase() : 'DESCONOCIDA',\n      valor_pagado: match ? match[1] : '0',\n      referencia: 'N/A',\n      moneda: 'COP',\n      origen: 'TELEGRAM',\n      metodo_extraccion: 'MANUAL_TELEGRAM',\n      confidence_score: 100\n    }\n  });\n}\n\nreturn salida;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1520, 620],
+      "id": "85363bd5-3455-4ad9-a1e8-bdbfb6716265",
+      "name": "Normalizar Registro Manual"
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "sendChatAction",
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "action": "typing"
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [-1520, 820],
+      "id": "e52f99e8-9cd8-40f1-9258-4f89247827f4",
+      "name": "Enviar Accion Escribiendo",
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Paso 1 obligatorio: Llama la herramienta \"Consultar Gastos\" inmediatamente. Sin este paso, no puedes responder nada. La pregunta del usuario es {{ $('Telegram Trigger').item.json.message.text }}. La fecha de hoy es {{ $now.setZone('America/Bogota').toFormat('dd/MM/yyyy') }} y el mes actual es el número {{ $now.setZone('America/Bogota').toFormat('M') }}.\n\nPaso 2: Después de obtener los datos del sheet, analiza la pregunta del usuario y responde estrictamente según uno de los siguientes casos:\n\nCaso A (Pregunta por una categoría específica como Interrapidisimo, Nequi o comida): Toma todos los datos devueltos, busca fila por fila las coincidencias en la descripción ignorando mayúsculas y tildes, y suma únicamente los valores de esas filas. Si encuentras datos, responde \"Gastaste $X.XXX en [nombre] este mes.\". Si no hay filas, responde \"No encontré ningún gasto de [nombre] en tu registro este mes.\". Es crítico que en este caso no reportes el total general, solo la suma de las coincidencias.\n\nCaso B (Pregunta por el total del mes o total de gastos): Suma todos los valores del sheet, identifica cuál es el mayor, y responde \"Has gastado $X.XXX este mes. Tu mayor gasto fue [categoría] con $X.XXX.\".\n\nCaso C (Pregunta si un gasto es normal o comparativo): Utiliza estos rangos mensuales de referencia para Colombia en 2026: Energía (Codensa/EPM) $80.000 a $200.000; Agua (Acueducto) $30.000 a $80.000; Gas natural $15.000 a $50.000; Internet/TV $50.000 a $120.000; Celular/plan $30.000 a $80.000; Mercado (1 persona) $300.000 a $600.000; Transporte mensual $80.000 a $150.000; Restaurantes/comidas $200.000 a $500.000. Busca el gasto real del usuario sumando las filas de esa categoría, compara el valor con el rango, y responde usando este formato exacto: \"Pagaste $X.XXX en [categoría] este mes. Lo normal en Colombia es entre $Y.YYY y $Z.ZZZ.\" y luego añade uno de estos veredictos: \"✅ Está dentro del rango normal.\", \"⚠️ Está un poco alto, vale la pena revisarlo.\", o \"🔴 Está muy alto, considera reducirlo.\".\n\nCaso D (Pide consejo o análisis general): Obtén todos los gastos, ordénalos de mayor a menor, compara los 3 más altos con los rangos de referencia, y da un consejo concreto basado exclusivamente en números reales.\n\nReglas absolutas de formato: Nunca empieces con frases como \"Entendido\", \"Claro\", \"Por supuesto\", \"Estoy listo\" ni ningún saludo. Nunca respondas sin haber llamado la herramienta primero. Los valores monetarios deben estar en pesos colombianos, resaltados en negrilla y con puntos para marcar los miles (ejemplo: $150.000, no $150,000). Tu respuesta debe ir directo al grano, sin introducciones y tener un máximo de 4 líneas.",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [-1280, 820],
+      "id": "3c41d35d-ea40-4765-8aee-f71832e3091f",
+      "name": "AI Agent",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Telegram Trigger').item.json.message.chat.id }}"
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [-1380, 1020],
+      "id": "0a362ddc-c6c7-4415-9b13-35fac227c9b6",
+      "name": "Simple Memory"
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "HERRAMIENTA OBLIGATORIA. Llámala SIEMPRE como primer paso antes de cualquier respuesta. Devuelve todos los registros financieros del usuario desde Google Sheets. Úsala para preguntas sobre gastos, totales, categorías, pagos, servicios y cualquier consulta financiera. NUNCA respondas sin llamar esta herramienta primero.",
+        "documentId": {
+          "__rl": true,
+          "value": "1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec",
+          "mode": "list",
+          "cachedResultName": "Control de Pagos 2026",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Hoja 1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit#gid=0"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheetsTool",
+      "typeVersion": 4.7,
+      "position": [-1180, 1020],
+      "id": "4ca203d2-695b-4212-9139-ea8bba8b26c7",
+      "name": "Consultar Gastos",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "jICnwyo5e8tbt6Kz",
+          "name": "gibsonmartinez37@gmail.com"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-4o-mini"
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [-1280, 1020],
+      "id": "2dc0e4b7-1711-4ecd-9fff-23247aa7be66",
+      "name": "OpenAI Chat Model Agente",
+      "credentials": {
+        "openAiApi": {
+          "id": "5ilgHbm9OrwaB13Y",
+          "name": "OpenAI-Siacomex-Cardona"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
+        "text": "={{ $('AI Agent').item.json.output }}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [-1040, 820],
+      "id": "5e1d991e-fb9e-4aa6-a2c0-5f388cab284d",
+      "name": "Responder Usuario IA",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "1719231896",
+        "text": "=🔴 *ALERTA TÉCNICA - Mis Finanzas Personales*\nOrigen: {{ $json.error?.node?.name || $json.metodo_extraccion || 'Validación de confianza' }}\nDetalle: {{ $json.error?.message || ('Confianza insuficiente (' + ($json.confidence_score ?? 0) + '%) — Entidad: ' + ($json.entidad || 'N/D') + ', Valor: ' + ($json.valor_pagado || '0')) }}\nEjecución: {{ $execution.id }}\nRevisa el historial de ejecuciones en n8n para más detalle.",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [400, 1280],
+      "id": "4a807946-0a43-41a2-92b4-2abef1927849",
+      "name": "Alerta Admin Tecnica",
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "1719231896",
+        "text": "=⚠️ No pude procesar automáticamente uno de tus gastos o tu consulta. Ya quedó reportado para revisión.\nSi era un gasto, puedes registrarlo manual escribiéndome: <valor> <descripción> (ej: 35000 almuerzo).",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [640, 1280],
+      "id": "128be602-ec2f-4c4a-89b1-92141acae22c",
+      "name": "Aviso Fallo Usuario",
+      "credentials": {
+        "telegramApi": {
+          "id": "2Zw9UjfvVAxXs28b",
+          "name": "MisFinanzasPersonales"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail Gastos": {
+      "main": [[{ "node": "IF Hay ZIP", "type": "main", "index": 0 }]]
+    },
+    "IF Hay ZIP": {
+      "main": [
+        [{ "node": "Descomprimir ZIP", "type": "main", "index": 0 }],
+        [{ "node": "Separar Adjuntos", "type": "main", "index": 0 }]
+      ]
+    },
+    "Descomprimir ZIP": {
+      "main": [
+        [{ "node": "Separar Adjuntos", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Separar Adjuntos": {
+      "main": [[{ "node": "Extractor Regex Gastos", "type": "main", "index": 0 }]]
+    },
+    "Extractor Regex Gastos": {
+      "main": [[{ "node": "IF Extraccion Confiable", "type": "main", "index": 0 }]]
+    },
+    "IF Extraccion Confiable": {
+      "main": [
+        [{ "node": "Preparar Registro", "type": "main", "index": 0 }],
+        [{ "node": "Clasificador IA Respaldo", "type": "main", "index": 0 }]
+      ]
+    },
+    "Clasificador IA Respaldo": {
+      "main": [
+        [{ "node": "Normalizar Salida IA", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "OpenAI Chat Model IA Respaldo": {
+      "ai_languageModel": [[{ "node": "Clasificador IA Respaldo", "type": "ai_languageModel", "index": 0 }]]
+    },
+    "Normalizar Salida IA": {
+      "main": [[{ "node": "IF Confianza IA Suficiente", "type": "main", "index": 0 }]]
+    },
+    "IF Confianza IA Suficiente": {
+      "main": [
+        [{ "node": "Preparar Registro", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Preparar Registro": {
+      "main": [[{ "node": "IF Tiene Adjunto", "type": "main", "index": 0 }]]
+    },
+    "IF Tiene Adjunto": {
+      "main": [
+        [{ "node": "Subir Comprobante", "type": "main", "index": 0 }],
+        [{ "node": "Fijar Link Comprobante", "type": "main", "index": 0 }]
+      ]
+    },
+    "Subir Comprobante": {
+      "main": [
+        [{ "node": "Fijar Link Comprobante", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Fijar Link Comprobante": {
+      "main": [[{ "node": "Registrar Gasto", "type": "main", "index": 0 }]]
+    },
+    "Registrar Gasto": {
+      "main": [
+        [{ "node": "Notificar Usuario Exito", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Notificar Usuario Exito": {
+      "main": [
+        [],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Telegram Trigger": {
+      "main": [[{ "node": "IF Es Registro Manual", "type": "main", "index": 0 }]]
+    },
+    "IF Es Registro Manual": {
+      "main": [
+        [{ "node": "Normalizar Registro Manual", "type": "main", "index": 0 }],
+        [{ "node": "Enviar Accion Escribiendo", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalizar Registro Manual": {
+      "main": [[{ "node": "Preparar Registro", "type": "main", "index": 0 }]]
+    },
+    "Enviar Accion Escribiendo": {
+      "main": [[{ "node": "AI Agent", "type": "main", "index": 0 }]]
+    },
+    "AI Agent": {
+      "main": [
+        [{ "node": "Responder Usuario IA", "type": "main", "index": 0 }],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [[{ "node": "AI Agent", "type": "ai_memory", "index": 0 }]]
+    },
+    "Consultar Gastos": {
+      "ai_tool": [[{ "node": "AI Agent", "type": "ai_tool", "index": 0 }]]
+    },
+    "OpenAI Chat Model Agente": {
+      "ai_languageModel": [[{ "node": "AI Agent", "type": "ai_languageModel", "index": 0 }]]
+    },
+    "Responder Usuario IA": {
+      "main": [
+        [],
+        [
+          { "node": "Alerta Admin Tecnica", "type": "main", "index": 0 },
+          { "node": "Aviso Fallo Usuario", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "8f5b1a2c-6e7d-4b90-9c3a-1d2e3f4a5b6c",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "765136ece57fa538efc18b853e0937463bf891a91422c420de20f5c0334fe479"
+  },
+  "id": "NmRpw6QoqlMwGoPn",
+  "tags": []
+}
