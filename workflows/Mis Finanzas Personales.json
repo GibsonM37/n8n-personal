@@ -27,7 +27,7 @@
       "credentials": {
         "gmailOAuth2": {
           "id": "kyqfZcYHpaYyuqSg",
-          "name": "Gmail account"
+          "name": "gibsonmartinez37@gmail.com"
         }
       }
     },
@@ -77,7 +77,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Une los adjuntos (vengan de un ZIP descomprimido o directo del correo) en un formato único.\n// Regla 2 - Prioridad 1: solo JavaScript nativo, sin IA en esta etapa.\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const bin = items[i].binary || {};\n  const llaves = Object.keys(bin);\n\n  const xmlKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.xml'));\n  const pdfKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.pdf'));\n\n  // Ancla al trigger (Regla 4): así no se rompe si insertamos nodos intermedios (por ejemplo un Wait).\n  const correo = $('Gmail Gastos').item.json;\n  const remitente = correo.from?.value?.[0]?.address || correo.From || 'desconocido';\n  const asunto = correo.subject || correo.Subject || 'sin asunto';\n  const cuerpo = correo.textPlain || correo.text || correo.snippet || '';\n\n  const binSalida = {};\n  if (xmlKey) binSalida.xml = bin[xmlKey];\n  if (pdfKey) binSalida.pdf = bin[pdfKey];\n\n  salida.push({\n    json: { remitente, asunto, cuerpo_texto: cuerpo, tiene_xml: !!xmlKey, tiene_pdf: !!pdfKey },\n    binary: binSalida\n  });\n}\n\nreturn salida;"
+        "jsCode": "// Une los adjuntos (vengan de un ZIP descomprimido o directo del correo) en un formato único.\n// Regla 2 - Prioridad 1: solo JavaScript nativo, sin IA en esta etapa.\n//\n// Muchos comprobantes (Nequi, bancos, comercios) NO llegan como XML/PDF adjunto: llegan como el\n// CUERPO del correo en HTML. Por eso, si no hay texto plano, se convierte el HTML a texto aquí\n// mismo (quitando etiquetas) para que el extractor de la siguiente etapa tenga algo que leer.\nfunction limpiarHtml(html) {\n  let t = html.replace(/<br\\s*\\/?>/gi, ' ');\n  t = t.replace(/<\\/td>|<\\/div>|<\\/p>|<\\/tr>|<\\/li>/gi, ' ');\n  t = t.replace(/<[^>]*>?/gm, ' ');\n  t = t.replace(/&nbsp;/gi, ' ').replace(/&aacute;/gi, 'á').replace(/&eacute;/gi, 'é').replace(/&iacute;/gi, 'í').replace(/&oacute;/gi, 'ó').replace(/&uacute;/gi, 'ú');\n  return t.replace(/\\s+/g, ' ').trim();\n}\n\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const bin = items[i].binary || {};\n  const llaves = Object.keys(bin);\n\n  const xmlKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.xml'));\n  const pdfKey = llaves.find(k => ((bin[k].fileName) || '').toLowerCase().endsWith('.pdf'));\n\n  // Ancla al trigger (Regla 4): así no se rompe si insertamos nodos intermedios (por ejemplo un Wait).\n  const correo = $('Gmail Gastos').item.json;\n  const remitente = correo.from?.value?.[0]?.address || correo.From || 'desconocido';\n  const asunto = correo.subject || correo.Subject || 'sin asunto';\n\n  let cuerpo = correo.textPlain || correo.text || '';\n  if (!cuerpo && correo.html) cuerpo = limpiarHtml(correo.html);\n  if (!cuerpo) cuerpo = correo.snippet || '';\n\n  const binSalida = {};\n  if (xmlKey) binSalida.xml = bin[xmlKey];\n  if (pdfKey) binSalida.pdf = bin[pdfKey];\n\n  salida.push({\n    json: { remitente, asunto, cuerpo_texto: cuerpo, tiene_xml: !!xmlKey, tiene_pdf: !!pdfKey },\n    binary: binSalida\n  });\n}\n\nreturn salida;"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -87,7 +87,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// EXTRACTOR DE GASTOS - Regex primero, IA solo de respaldo (Regla 2 del proyecto).\n// Cada funcion extractora devuelve null si no reconoce el formato; gana la primera que acierte.\n\nfunction limpiarValor(crudo) {\n  if (!crudo) return '0';\n  return crudo.split('.')[0].replace(/[^\\d]/g, '') || '0';\n}\n\nconst extractores = {\n  // Factura DIAN propia adjunta en XML (ej. servicios publicos, compras con NIT).\n  xmlDian: (xmlTexto) => {\n    let xml = xmlTexto;\n    const mCdata = xml.match(/<!\\[CDATA\\[(<\\?xml[\\s\\S]*?<\\/Invoice>)\\]\\]>/);\n    if (mCdata) xml = mCdata[1];\n    xml = xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&amp;/g, '&');\n\n    const total = xml.match(/<cbc:PayableAmount[^>]*>([\\d.]+)<\\/cbc:PayableAmount>/i)?.[1];\n    const entidad = xml.match(/<cac:AccountingSupplierParty>[\\s\\S]*?<cbc:RegistrationName[^>]*>([^<]+)<\\/cbc:RegistrationName>/i)?.[1]?.toUpperCase();\n    const referencia = xml.match(/<cbc:ID[^>]*>([A-Z0-9-]+)<\\/cbc:ID>/i)?.[1];\n\n    if (!total || !entidad) return null;\n    return { entidad, valor_pagado: limpiarValor(total), referencia: referencia || 'N/A', moneda: 'COP', confidence_score: 100, metodo_extraccion: 'REGEX_XML' };\n  },\n\n  // Comprobantes Nequi / Puntored.\n  nequi: (texto) => {\n    const valor = texto.match(/valor[:\\s]*\\$?\\s*([0-9.,]+)/i)?.[1];\n    if (!valor) return null;\n    const referencia = texto.match(/referencia\\s*(?:1|de pago)?[:\\s]*([0-9]{8,})/i)?.[1]\n      || texto.match(/id\\s*transacci[óo]n[:\\s]*([0-9]+)/i)?.[1] || 'N/A';\n    return { entidad: 'NEQUI', valor_pagado: limpiarValor(valor), referencia, moneda: 'COP', confidence_score: 90, metodo_extraccion: 'REGEX_NEQUI' };\n  },\n\n  // Notificaciones push de apps bancarias / plataformas (Bancolombia, Booking, generico).\n  notificacionApp: (texto, remitente) => {\n    const plano = texto.replace(/\\s+/g, ' ').toLowerCase();\n    const rBancolombia = /pagaste\\s*\\$?\\s*([\\d.,]+)/i;\n    const rBooking = /importe pagado.{0,80}?€\\s*([\\d.,]+)/i;\n    const rGenerico = /(?:total|monto|valor|pagado).{0,50}?(?:\\$|€|usd|cop)\\s*([\\d.,]+)/i;\n\n    const match = plano.match(rBancolombia) || plano.match(rBooking) || plano.match(rGenerico);\n    if (!match) return null;\n\n    const remitenteSeguro = String(remitente || '').toLowerCase();\n    let entidad = 'DESCONOCIDA';\n    let moneda = 'COP';\n    if (remitenteSeguro.includes('bancolombia') || plano.includes('bancolombia')) entidad = 'BANCOLOMBIA APP';\n    else if (remitenteSeguro.includes('booking') || plano.includes('booking')) { entidad = 'BOOKING.COM'; moneda = 'EUR'; }\n\n    return { entidad, valor_pagado: limpiarValor(match[1]), referencia: 'N/A', moneda, confidence_score: 85, metodo_extraccion: 'REGEX_NOTIFICACION' };\n  }\n};\n\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const j = items[i].json;\n  let resultado = null;\n\n  if (j.tiene_xml) {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'xml');\n    resultado = extractores.xmlDian(buf.toString('utf8'));\n  }\n\n  if (!resultado) {\n    const texto = `${j.asunto} ${j.cuerpo_texto}`;\n    if (/nequi|puntored/i.test(texto)) resultado = extractores.nequi(texto);\n    if (!resultado) resultado = extractores.notificacionApp(texto, j.remitente);\n  }\n\n  if (!resultado) {\n    resultado = { entidad: 'DESCONOCIDA', valor_pagado: '0', referencia: 'N/A', moneda: 'COP', confidence_score: 0, metodo_extraccion: 'NINGUNO' };\n  }\n\n  salida.push({\n    json: {\n      ...resultado,\n      origen: 'EMAIL',\n      remitente: j.remitente,\n      asunto: j.asunto,\n      texto_original: `${j.asunto} ${j.cuerpo_texto}`.slice(0, 2000)\n    },\n    binary: items[i].binary\n  });\n}\n\nreturn salida;"
+        "jsCode": "// EXTRACTOR DE GASTOS - Regex primero, IA solo de respaldo (Regla 2 del proyecto).\n// Cada funcion extractora devuelve null si no reconoce el formato; gana la primera que acierte.\n\nfunction limpiarValor(crudo) {\n  if (!crudo) return '0';\n  return crudo.split('.')[0].replace(/[^\\d]/g, '') || '0';\n}\n\nconst extractores = {\n  // Factura DIAN propia adjunta en XML (ej. servicios publicos, compras con NIT).\n  xmlDian: (xmlTexto) => {\n    let xml = xmlTexto;\n    const mCdata = xml.match(/<!\\[CDATA\\[(<\\?xml[\\s\\S]*?<\\/Invoice>)\\]\\]>/);\n    if (mCdata) xml = mCdata[1];\n    xml = xml.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&amp;/g, '&');\n\n    const total = xml.match(/<cbc:PayableAmount[^>]*>([\\d.]+)<\\/cbc:PayableAmount>/i)?.[1];\n    const entidad = xml.match(/<cac:AccountingSupplierParty>[\\s\\S]*?<cbc:RegistrationName[^>]*>([^<]+)<\\/cbc:RegistrationName>/i)?.[1]?.toUpperCase();\n    const referencia = xml.match(/<cbc:ID[^>]*>([A-Z0-9-]+)<\\/cbc:ID>/i)?.[1];\n\n    if (!total || !entidad) return null;\n    return { entidad, valor_pagado: limpiarValor(total), referencia: referencia || 'N/A', moneda: 'COP', confidence_score: 100, metodo_extraccion: 'REGEX_XML' };\n  },\n\n  // Comprobantes Nequi / Puntored / Daviplata en texto (sin XML ni ZIP): frases variadas segun el tipo\n  // de operacion (pago de factura, envio, compra), por eso el regex de valor es permisivo a proposito.\n  nequi: (texto) => {\n    const valor = texto.match(/(?:valor|pagaste|pago de|enviaste|transferiste|compra por|monto)[^\\d$]{0,20}\\$?\\s*([0-9][0-9.,]{2,})/i)?.[1]\n      || texto.match(/\\$\\s*([0-9][0-9.,]{2,})/)?.[1];\n    if (!valor) return null;\n    const referencia = texto.match(/referencia\\s*(?:1|de pago)?[:\\s]*([0-9]{6,})/i)?.[1]\n      || texto.match(/id\\s*transacci[óo]n[:\\s]*([0-9]+)/i)?.[1]\n      || texto.match(/n[uú]mero\\s*de\\s*(?:aprobaci[óo]n|autorizaci[óo]n)[:\\s]*([0-9]{4,})/i)?.[1] || 'N/A';\n    const entidad = /daviplata/i.test(texto) ? 'DAVIPLATA' : /puntored/i.test(texto) ? 'PUNTORED' : 'NEQUI';\n    return { entidad, valor_pagado: limpiarValor(valor), referencia, moneda: 'COP', confidence_score: 90, metodo_extraccion: 'REGEX_NEQUI' };\n  },\n\n  // Notificaciones push de apps bancarias / plataformas (Bancolombia, Booking, generico).\n  notificacionApp: (texto, remitente) => {\n    const plano = texto.replace(/\\s+/g, ' ').toLowerCase();\n    const rBancolombia = /pagaste\\s*\\$?\\s*([\\d.,]+)/i;\n    const rBooking = /importe pagado.{0,80}?€\\s*([\\d.,]+)/i;\n    const rGenerico = /(?:total|monto|valor|pagado|precio).{0,50}?(?:\\$|€|usd|cop)\\s*([\\d.,]+)/i;\n\n    const match = plano.match(rBancolombia) || plano.match(rBooking) || plano.match(rGenerico);\n    if (!match) return null;\n\n    const remitenteSeguro = String(remitente || '').toLowerCase();\n    let entidad = 'DESCONOCIDA';\n    let moneda = 'COP';\n    if (remitenteSeguro.includes('bancolombia') || plano.includes('bancolombia')) entidad = 'BANCOLOMBIA APP';\n    else if (remitenteSeguro.includes('booking') || plano.includes('booking')) { entidad = 'BOOKING.COM'; moneda = 'EUR'; }\n    else if (remitenteSeguro.includes('nequi') || plano.includes('nequi')) entidad = 'NEQUI';\n    else if (plano.includes('daviplata')) entidad = 'DAVIPLATA';\n\n    return { entidad, valor_pagado: limpiarValor(match[1]), referencia: 'N/A', moneda, confidence_score: 85, metodo_extraccion: 'REGEX_NOTIFICACION' };\n  }\n};\n\nconst items = $input.all();\nconst salida = [];\n\nfor (let i = 0; i < items.length; i++) {\n  const j = items[i].json;\n  let resultado = null;\n\n  if (j.tiene_xml) {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'xml');\n    resultado = extractores.xmlDian(buf.toString('utf8'));\n  }\n\n  if (!resultado) {\n    const texto = `${j.asunto} ${j.cuerpo_texto}`;\n    if (/nequi|puntored/i.test(texto)) resultado = extractores.nequi(texto);\n    if (!resultado) resultado = extractores.notificacionApp(texto, j.remitente);\n  }\n\n  if (!resultado) {\n    resultado = { entidad: 'DESCONOCIDA', valor_pagado: '0', referencia: 'N/A', moneda: 'COP', confidence_score: 0, metodo_extraccion: 'NINGUNO' };\n  }\n\n  salida.push({\n    json: {\n      ...resultado,\n      origen: 'EMAIL',\n      remitente: j.remitente,\n      asunto: j.asunto,\n      texto_original: `${j.asunto} ${j.cuerpo_texto}`.slice(0, 2000)\n    },\n    binary: items[i].binary\n  });\n}\n\nreturn salida;"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -312,17 +312,17 @@
         "operation": "append",
         "documentId": {
           "__rl": true,
-          "value": "1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec",
+          "value": "1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE",
           "mode": "list",
-          "cachedResultName": "Control de Pagos 2026",
-          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit?usp=drivesdk"
+          "cachedResultName": "Control de Gastos Personales",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE/edit?usp=drivesdk"
         },
         "sheetName": {
           "__rl": true,
           "value": "gid=0",
           "mode": "list",
-          "cachedResultName": "Hoja 1",
-          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit#gid=0"
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE/edit#gid=0"
         },
         "columns": {
           "mappingMode": "defineBelow",
@@ -456,7 +456,7 @@
     },
     {
       "parameters": {
-        "resource": "chat",
+        "resource": "message",
         "operation": "sendChatAction",
         "chatId": "={{ $('Telegram Trigger').item.json.message.chat.id }}",
         "action": "typing"
@@ -507,17 +507,17 @@
         "toolDescription": "HERRAMIENTA OBLIGATORIA. Llámala SIEMPRE como primer paso antes de cualquier respuesta. Devuelve todos los registros financieros del usuario desde Google Sheets. Úsala para preguntas sobre gastos, totales, categorías, pagos, servicios y cualquier consulta financiera. NUNCA respondas sin llamar esta herramienta primero.",
         "documentId": {
           "__rl": true,
-          "value": "1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec",
+          "value": "1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE",
           "mode": "list",
-          "cachedResultName": "Control de Pagos 2026",
-          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit?usp=drivesdk"
+          "cachedResultName": "Control de Gastos Personales",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE/edit?usp=drivesdk"
         },
         "sheetName": {
           "__rl": true,
           "value": "gid=0",
           "mode": "list",
-          "cachedResultName": "Hoja 1",
-          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1bARoL3g_hIV355yjl6JDnjnBgooRfvqxs8KHIX0yVec/edit#gid=0"
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Asnh4L0S3wfQubSmek_AJVal0AehQ36IecyzHp4RRyE/edit#gid=0"
         },
         "options": {}
       },
